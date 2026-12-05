@@ -23,6 +23,12 @@ no sound itself. It is a native VST2 plugin with a touchscreen skin and Q-Link c
 
 The screen has six pages (SEQ A, EDIT A, SEQ B, EDIT B, MOD, GLOBAL), and the Q-Links follow the page you are on.
 
+**Force-Look (1.3.0):** the skin was redone in the style of mpc-vst-rattler 1.1, in acid yellow on black: large type,
+big buttons and option segments, arc knobs, a page of its own per tab. GENERATE, MUTATE, DIR and REGEN sit in the top
+band of each SEQ page; MUTE, CV MODE, presets and TO CLIP are on GLOBAL. `vst/gen_layout.py` writes `layout.conf`;
+`vst/force_look.py` (vst.json `skin_post`) repaints the skin after the generator. After installing, restart the Force
+once: MPC loads a changed skin only after a restart.
+
 ### SEQ A and SEQ B
 Each line is an independent sequencer of 2 to 32 steps. Both follow the MPC transport through the fork's clock fix: every 24-PPQN pulse is taken from the host's song position by its absolute index and fed exactly once, so tempo changes, uneven audio blocks and loop wraps neither double nor lose a step. The controls are the same
 on both pages.
@@ -106,6 +112,23 @@ touchscreen (or MIDI CC), like the other switches.
 | CV MODE | Sends both lines to a Force CV track for external CV/Gate hardware instead of a MIDI synth |
 | MUTE | Silences Acid's notes while the sequence keeps running in time (also on both SEQ pages) |
 | CONTROL CH | The MIDI channel Acid listens on for remote control (see *Steuerung per MIDI* below). OFF, 1–16, default 16 |
+| TO CLIP | Writes what Acid plays into the clip selected on the Force (see *TO CLIP* below) |
+| CLIP LEN | How many bars TO CLIP writes: 1, 2, 4 or 8 (saved with the project) |
+| CLIP | The result of the last TO CLIP |
+
+### TO CLIP (1.3.0)
+Writes the line into a clip of the Force's Clip Matrix, so it can be edited, arranged and recorded like any other clip.
+Needs **mpc-clip-bridge** (lunarscraper fork 1.3.1 with the Force profile) installed on the Force.
+
+1. On the Force, select the clip to write into (Clip Matrix, any track that holds notes, e.g. the synth track Acid
+   plays). An empty slot gets a new clip.
+2. Set **CLIP LEN** (1, 2, 4 or 8 bars) and press **TO CLIP** on GLOBAL (or CC 103 on the Control Ch).
+3. **CLIP** shows the result, e.g. `CLIP: Spur 3 / Clip 2 - 41 Noten, 4 Takte`.
+
+What is written is what Acid would play over those bars from the first step: both lines as blended, accents as
+velocity, slides and HOLD as long, overlapping notes, the LFOs and REGEN as they run. It is rendered on a private copy
+of the engine, so the running line is not disturbed. The clip's notes are replaced (one undo step on the Force, plus
+one for the length). To hear only the clip afterwards, mute Acid (MUTE) or take its port off the track.
 
 ### Blend modes
 Except in LAYER, A and B are merged into one mono line, so a synth on a single track plays one note at a time. The
@@ -191,8 +214,8 @@ Sequencer-Plugins vom selben Controller steuern, jedes auf seinem eigenen Kanal.
 | 70 | Scale | 100 | Preset-Platz |
 | 71 | Root | 101 | Load |
 | 72 | Swing | 102 | Save |
-| 73 | Jitter | | |
-| 74 | Reset All | | |
+| 73 | Jitter | 103 | TO CLIP |
+| 74 | Reset All | 104 | CLIP LEN |
 | 75 | Blend Mode | | |
 | 76 | Blend A>B | | |
 | 77 | CV Mode | | |
@@ -248,7 +271,8 @@ mpc-vst-plugins' shared `vst-release.yml`.
 
 - `src/`: the generation engine (`acid_core.c/.h`), vendored from `sd88me/force-acid` (see `src/VENDORED.md`)
 - `vst/`: the plugin (`acid_vst.cpp`, MIDI out over ALSA seq), skin config (`vst.json`, `layout.conf`,
-  `module.json`, `skin.css`, `fonts/`) and the build and test scripts
+  `module.json`, `gen_layout.py`, `force_look.py`, `fonts/`), `clipbridge.h` (TO CLIP), and the build and test
+  scripts (`clip_test.cpp` + `fake_bridge.h`: TO CLIP against a fake mpc-clip-bridge)
 - `vst-fx/`: Acid FX, only its own `vst.json` (`"effect": true`, own UID/name/.so) and build/test scripts; the
   source, parameters and skin come from `vst/`
 

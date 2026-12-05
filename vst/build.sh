@@ -13,8 +13,9 @@ MPC_VST="${MPC_VST:-../../mpc-vst}"
 U="$(id -u):$(id -g)"
 mkdir -p build
 
-# 1. skin artwork renderer: the browser one (vst.json "art": "html" -- docs/SKIN_STUDIO.md),
-# so skin.css/@font-face and images/acid_top.svg's inline SVG can be used for the redone skin.
+# 1. skin artwork renderer: the browser one (vst.json "art": "html" -- docs/SKIN_STUDIO.md).
+# 1.3.0: the browser renderer stays (images/note_strip.png, images/run_*.png need it); force_look.py (vst.json
+# "skin_post", Pillow is in the html-art image) then repaints the skin in the Force-Look.
 docker build -q -t mpc-vst-html-art "$MPC_VST/tools/html_art" >/dev/null
 
 # 2. params.h, skin, pluginlist-entry.xml

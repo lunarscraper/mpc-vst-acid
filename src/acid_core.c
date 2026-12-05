@@ -1778,6 +1778,22 @@ static void acid_set_param(void *instance, const char *key, const char *val) {
         t->song_step = strtol(val, NULL, 10);
     } else if (strcmp(key, "mute") == 0) {
         t->mute = parse_int(val, 0) ? 1 : 0;
+    } else if (strcmp(key, "render_start") == 0) {
+        /* FORCE-ONLY (TO CLIP, lunarscraper fork): a private copy of the instance renders a clip offline. It runs
+         * on its own pulses whatever the MPC transport does (the live clock status is shared by all instances),
+         * from the first step, as a Start would. */
+        t->follow_transport = 0;
+        t->running = 1;
+        for (int i = 0; i < NUM_SEQS; i++) {
+            t->seq[i].position = t->seq[i].length - 1;
+            t->seq[i].pendulum_fwd = 1;
+            t->seq[i].auto_gen_step_count = 0;
+        }
+        t->clock_pulses = 5;
+        t->sample_accum = 0;
+        t->bar_step_count = 0;
+        t->swing_pulse_idx = 0; t->chain_fresh = 1;
+        t->grid_driven = 0;
     }
 }
 

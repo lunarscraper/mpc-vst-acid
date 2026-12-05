@@ -3,7 +3,7 @@
 #   vst-fx/build/acid_fx.so, vst-fx/build/skin/  packaged together as ONE plugin folder in /sdcard/Synths
 #   vst-fx/build/pluginlist-entry.xml             the <PLUGIN ... category="Effect"> line
 # Only vst.json differs ("effect": true -> PLUG_EFFECT in params.h); acid_vst.cpp, module.json,
-# layout.conf, skin.css, images/ and fonts/ are taken from ../vst.
+# layout.conf, images/, fonts/ and force_look.py are taken from ../vst.
 set -euo pipefail
 cd "$(dirname "$0")"
 MPC_VST="$(cd "${MPC_VST:-../../mpc-vst}" && pwd)"
@@ -11,6 +11,8 @@ U="$(id -u):$(id -g)"
 mkdir -p build
 
 # 1. skin artwork renderer: the browser one, as for ../vst
+# 1.3.0: the browser renderer stays (images/note_strip.png, images/run_*.png need it); force_look.py (vst.json
+# "skin_post", Pillow is in the html-art image) then repaints the skin in the Force-Look.
 docker build -q -t mpc-vst-html-art "$MPC_VST/tools/html_art" >/dev/null
 
 # 2. params.h (with PLUG_EFFECT), skin, pluginlist-entry.xml. The whole repo is mounted, since the

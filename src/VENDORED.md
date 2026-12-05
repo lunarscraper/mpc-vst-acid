@@ -23,3 +23,5 @@ note_for_step(), VEL RAND on its own PRNG (vel_rng).
 "seed" get/set, and the song-position step path (0xF9 + "song_step"). The VST wrapper here keeps the
 fork's PpqClock fix (24-PPQN pulses by absolute ppq index, exact-once) and never sends 0xF9, so the core
 stays pulse-counted exactly as before; the song-position path is present but unused.
+(6) TO CLIP (1.3.0): set_param "render_start" puts a private copy of an instance into free-running render mode (no
+transport following, positions as on Start), so the VST wrapper can render the sequence into a clip offline.

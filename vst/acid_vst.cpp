@@ -41,8 +41,15 @@
  *   CC 80..87          LFO 1: shape, rate, sync, div, dest 1, amount 1, dest 2, amount 2 (MOD page)
  *   CC 88..95          LFO 2: the same
  *   CC 100..102        preset slot, load, save
+ *   CC 103 / 104       TO CLIP (>= 64) / CLIP LEN
  * Triggers (generate, mutate, load, save) fire when the value rises past 64. 0..127 is spread over
  * the parameter's range; selectors pick their option directly.
+ *
+ * TO CLIP (1.3.0, lunarscraper): renders CLIP LEN bars of what Acid plays (both lines as blended, accents as
+ * velocity, slides and HOLD as overlapping/long notes, LFOs and REGEN as they run) into the clip selected on the
+ * Force, through mpc-clip-bridge (clipbridge.h, its own worker thread). The render runs on a private copy of
+ * the core instance (state as a preset slot, "render_start" = free-running from step 1), so the live line is
+ * not touched. CLIP shows the result. Without the bridge: "Clip Bridge nicht installiert".
  * ========================================================================== */
 #include <algorithm>
 #include <atomic>
@@ -63,6 +70,9 @@ extern "C" {
 }
 #include "params.h"
 #include "popup.h"    /* mpc-vst-plugins wrapper/popup.h, copied into build/ by build.sh */
+#include "clipbridge.h" /* TO CLIP: mpc-clip-bridge client (own worker thread, no I/O on host threads) */
+#include <memory>
+#include <vector>
 
 #ifdef PLUG_EFFECT
 #define SO_FILE  "/acid_fx.so"
@@ -196,7 +206,7 @@ static inline bool ppq_clock_block(PpqClock *c, double ppq, double tempo, double
     return true;
 }
 
-#define BUILD_ID "edit-mod-2026-10-22"
+#define BUILD_ID "to-clip-2026-12-05"
 
 /* ---------------------------------------------------------------------------
  * Preset bank: NSLOTS slots shared by every Acid instance and every project,
@@ -332,6 +342,10 @@ struct Plugin {
        incoming event that matches one, once, instead of re-feeding it. */
     uint8_t sent_ring[16][3] = {{0}};
     int sent_len = 0, sent_pos = 0;
+    /* TO CLIP */
+    std::unique_ptr<ClipBridge> clip;
+    int clip_bars = 2;                     /* CLIP LEN option: 0..3 = 1/2/4/8 bars (project chunk, not slots) */
+    unsigned clip_rev = 0;                 /* last ClipBridge::revision() the host was told about */
 };
 static bool was_just_sent(Plugin *w, const uint8_t *m) {
     /* Match on status+data1 only, NOT velocity (data2): verified 2026-09-27
@@ -381,6 +395,8 @@ static float str_to_norm(const param_t *p, const char *s) {
 }
 static int g_i_slot = -1, g_i_load = -1, g_i_save = -1;   /* wrapper-only params (module.json: slot/load/save) */
 static int g_i_cc = -1, g_i_mute = -1;                     /* wrapper-only cc_ch; mute (not saved in slots) */
+static int g_i_toclip = -1, g_i_clipbars = -1, g_i_clipst = -1;   /* wrapper-only TO CLIP, CLIP LEN, CLIP (readout) */
+static bool is_clip_param(int i) { return i >= 0 && (i == g_i_toclip || i == g_i_clipbars || i == g_i_clipst); }
 /* EDIT-page params ("a_e3_note", "b_edit_bar", "a_run" ...) mirror the pattern, which the engine changes behind
  * the host's back (Generate, Mutate, knobs, LFOs, the bar switch). They are derived state: pushed to the host from
  * processReplacing and left out of the project chunk and the preset slots (the locks are saved as "a_locks"). */
@@ -398,6 +414,9 @@ static void find_preset_params() {
         else if (!std::strcmp(PARAMS[i].key, "save")) g_i_save = i;
         else if (!std::strcmp(PARAMS[i].key, "cc_ch")) g_i_cc = i;
         else if (!std::strcmp(PARAMS[i].key, "mute")) g_i_mute = i;
+        else if (!std::strcmp(PARAMS[i].key, "to_clip")) g_i_toclip = i;
+        else if (!std::strcmp(PARAMS[i].key, "clip_bars")) g_i_clipbars = i;
+        else if (!std::strcmp(PARAMS[i].key, "clip_status")) g_i_clipst = i;
     }
 }
 static int param_index(const char *key) {
@@ -409,6 +428,8 @@ static float get_norm(Plugin *w, int i) {
     int n;
     if (i == g_i_slot) return (float)w->cur / (NSLOTS - 1);
     if (i == g_i_cc) return PARAMS[i].nopts > 1 ? (float)w->cc_ch / (PARAMS[i].nopts - 1) : 0.0f;
+    if (i == g_i_clipbars) return PARAMS[i].nopts > 1 ? (float)w->clip_bars / (PARAMS[i].nopts - 1) : 0.0f;
+    if (i == g_i_toclip || i == g_i_clipst) return 0.0f;
     if (is_run_param(i)) {   /* running light: 1..16 = the playing step's column in the bar shown, 0 = none */
         int run = 0, bar = 0;
         char key[16], b2[16];
@@ -690,6 +711,10 @@ static std::string build_state(Plugin *w, bool for_slot) {
     std::string s;
     for (int i = 0; i < NPARAMS; i++) {
         if (PARAMS[i].momentary || popup_is(i) || i == g_i_slot || is_edit_param(i)) continue;
+        if (is_clip_param(i)) {
+            if (i == g_i_clipbars && !for_slot) { s += "clip_bars="; s += std::to_string(w->clip_bars); s += ';'; }
+            continue;
+        }
         if (i == g_i_cc) {
             if (!for_slot) { s += "cc_ch="; s += std::to_string(w->cc_ch); s += ';'; }
             continue;
@@ -729,6 +754,11 @@ static void apply_state(Plugin *w, std::string s, bool with_slot) {   /* by valu
             if (with_slot && v >= 0 && v < NSLOTS) w->cur = v;
             continue;
         }
+        if (!std::strcmp(tok, "clip_bars")) {   /* wrapper-only, project only */
+            int v = std::atoi(eq + 1);
+            if (v >= 0 && v <= 3) w->clip_bars = v;
+            continue;
+        }
         if (!std::strcmp(tok, "cc_ch")) {   /* wrapper-only; slots never carry it (see build_state) */
             int v = std::atoi(eq + 1);
             if (v >= 0 && v <= 16) w->cc_ch = v;
@@ -756,6 +786,88 @@ static void slot_save(Plugin *w) {
 }
 
 /* ---------------------------------------------------------------------------
+ * TO CLIP: render CLIP LEN bars on a private copy of the core, send them to the selected clip
+ * ------------------------------------------------------------------------- */
+static const int CLIP_BARS[4] = {1, 2, 4, 8};
+/* state -> a fresh instance (same keys as apply_state, no slot/cc handling) */
+static void state_into(void *inst, std::string s) {
+    char *save = nullptr;
+    for (char *tok = strtok_r(&s[0], ";", &save); tok; tok = strtok_r(nullptr, ";", &save)) {
+        char *eq = std::strchr(tok, '=');
+        if (!eq) continue;
+        *eq = 0;
+        if (!std::strcmp(tok, "prog") || !std::strcmp(tok, "cc_ch") || !std::strcmp(tok, "clip_bars")) continue;
+        g_api->set_param(inst, tok, eq + 1);
+    }
+}
+/* the core's output as clip notes: 24-PPQN pulses (40 ticks at 960 PPQ), four tick() slices per pulse for the
+ * gate ends; a note-on of a pitch still sounding ends it there. A slide (the core sends the next note-on, then the
+ * old note's off, at the same tick) keeps SLIDE_OVERLAP ticks of overlap in the clip, so the synth glides. */
+static const long long SLIDE_OVERLAP = 10;
+extern "C" int acid_render_notes(void *inst, int bars, float bpm, std::vector<ClipNote> *out);
+int acid_render_notes(void *inst, int bars, float bpm, std::vector<ClipNote> *out) {
+    if (bpm < 20.0f || bpm > 400.0f) bpm = 120.0f;
+    const long long total = (long long)bars * 96;              /* pulses */
+    const long long len_ticks = total * 40;
+    const double spp = MOVE_SAMPLE_RATE * 60.0 / (bpm * 24.0); /* samples per pulse */
+    long long on_tick[16][128];
+    int on_vel[16][128];
+    long long last_on_t[16];
+    int last_on_n[16];
+    for (int c = 0; c < 16; c++) { last_on_t[c] = -1; last_on_n[c] = -1; }
+    for (auto &r : on_tick) for (long long &x : r) x = -1;
+    uint8_t m[MIDI_FX_MAX_OUT_MSGS][3];
+    int ml[MIDI_FX_MAX_OUT_MSGS];
+    auto take = [&](int n, long long tick) {
+        for (int k = 0; k < n; k++) {
+            const int st = m[k][0] & 0xF0, ch = m[k][0] & 0x0F, nt = m[k][1] & 0x7F, vel = m[k][2];
+            const bool on = st == 0x90 && vel > 0, off = st == 0x80 || (st == 0x90 && vel == 0);
+            if (!on && !off) continue;
+            if (on_tick[ch][nt] >= 0) {   /* ends here: a note-off, or the same pitch again */
+                const bool slide = off && last_on_t[ch] == tick && last_on_n[ch] != nt;
+                const long long end = slide ? std::min(len_ticks, tick + SLIDE_OVERLAP) : tick;
+                out->push_back({nt, on_tick[ch][nt], on_vel[ch][nt], std::max(1LL, end - on_tick[ch][nt])});
+                on_tick[ch][nt] = -1;
+            }
+            if (on && tick < len_ticks) {
+                on_tick[ch][nt] = tick; on_vel[ch][nt] = std::max(1, std::min(127, vel));
+                last_on_t[ch] = tick; last_on_n[ch] = nt;
+            }
+        }
+    };
+    const uint8_t clk = 0xF8;
+    double acc = 0.0;
+    for (long long p = 0; p < total; p++) {
+        take(g_api->process_midi(inst, &clk, 1, m, ml, MIDI_FX_MAX_OUT_MSGS), p * 40);
+        for (int q = 0; q < 4; q++) {
+            acc += spp / 4.0;
+            const int fr = (int)acc;
+            acc -= fr;
+            take(g_api->tick(inst, fr, MOVE_SAMPLE_RATE, m, ml, MIDI_FX_MAX_OUT_MSGS), p * 40 + (q + 1) * 10);
+        }
+    }
+    for (int ch = 0; ch < 16; ch++)   /* still sounding at the end: up to the clip's end */
+        for (int nt = 0; nt < 128; nt++)
+            if (on_tick[ch][nt] >= 0) out->push_back({nt, on_tick[ch][nt], on_vel[ch][nt], std::max(1LL, len_ticks - on_tick[ch][nt])});
+    return (int)out->size();
+}
+static void to_clip(Plugin *w) {
+    if (!w->clip) return;
+    const int bars = CLIP_BARS[std::max(0, std::min(3, w->clip_bars))];
+    std::string st = std::string(NEW_KNOB_DEFAULTS) + build_state(w, true);
+    void *t = g_api->create_instance(".", nullptr);
+    if (!t) { w->clip->set_status("CLIP: Fehler (Kopie)"); return; }
+    state_into(t, st);
+    g_api->set_param(t, "mute", "0");
+    g_api->set_param(t, "render_start", "1");
+    std::vector<ClipNote> notes;
+    acid_render_notes(t, bars, g_bpm.load(), &notes);
+    g_api->destroy_instance(t);
+    LOG("[acid_vst] %p TO CLIP: %zu notes, %d bars\n", (void *)w, notes.size(), bars);
+    if (!w->clip->send(notes, (long long)bars * 3840)) w->clip->set_status("CLIP: laeuft noch ...");
+}
+
+/* ---------------------------------------------------------------------------
  * Control by MIDI (see the header): Control In port, and CCs/notes the host
  * hands the plugin as VST events. Audio thread; takes w->lock per core call.
  * ------------------------------------------------------------------------- */
@@ -771,6 +883,8 @@ static const char *cc_key(int cc, char *buf, size_t max) {
     if (cc >= 70 && cc <= 78) return GLOB[cc - 70];
     if (cc >= 80 && cc <= 95) { std::snprintf(buf, max, "lfo%d_%s", cc < 88 ? 1 : 2, LFO[(cc - 80) % 8]); return buf; }
     if (cc >= 100 && cc <= 102) return PRE[cc - 100];
+    if (cc == 103) return "to_clip";
+    if (cc == 104) return "clip_bars";
     return nullptr;
 }
 static void control_in(Plugin *w, uint8_t status, uint8_t d1, uint8_t d2) {
@@ -797,6 +911,12 @@ static void control_in(Plugin *w, uint8_t status, uint8_t d1, uint8_t d2) {
     w->cc_high[d1] = high;
     if (i == g_i_load || i == g_i_save) {
         if (rising) { if (i == g_i_load) slot_load(w); else slot_save(w); w->master(&w->fx, audioMasterUpdateDisplay, 0, 0, 0, 0.0f); }
+        return;
+    }
+    if (i == g_i_toclip) { if (rising) to_clip(w); return; }
+    if (i == g_i_clipbars) {
+        w->clip_bars = (int)std::lround(d2 / 127.0f * 3);
+        w->master(&w->fx, audioMasterAutomate, i, 0, 0, w->clip_bars / 3.0f);
         return;
     }
     if (p->momentary) {
@@ -833,6 +953,10 @@ static void processReplacing(AEffect *e, float **in, float **out, int32_t n) {
     for (int32_t i = 0; i < n; i++) out[0][i] = out[1][i] = 0.0f;   /* MIDI generator: no audio */
 #endif
     alsa_poll(w);   /* Control In first, so a transpose or knob move lands on this block's steps */
+    if (w->clip && w->clip->revision() != w->clip_rev) {   /* TO CLIP finished or moved on: redraw CLIP */
+        w->clip_rev = w->clip->revision();
+        w->master(&w->fx, audioMasterUpdateDisplay, 0, 0, 0, 0.0f);
+    }
     feed_transport(w, n);
     for (int i = 0; i < NPARAMS; i++)
         if (w->release[i]) { w->release[i] = 0; w->held[i] = false; w->master(&w->fx, audioMasterAutomate, i, 0, 0, 0.0f); }
@@ -887,6 +1011,14 @@ static void setParameter(AEffect *e, int32_t i, float n) {
         if (v != w->cur) { w->cur = v; w->master(&w->fx, audioMasterUpdateDisplay, 0, 0, 0, 0.0f); }
         return;
     }
+    if (i == g_i_toclip) {
+        bool down = n > 0.5f;
+        bool rising = down && !w->held[i];
+        w->held[i] = down;
+        if (rising) { to_clip(w); w->release[i] = 1; }
+        return;
+    }
+    if (i == g_i_clipst) return;   /* readout */
     if (i == g_i_load || i == g_i_save) {
         bool down = n > 0.5f;
         bool rising = down && !w->held[i];
@@ -924,6 +1056,11 @@ static void setParameter(AEffect *e, int32_t i, float n) {
             n = (float)idx / (p->nopts - 1);
             nudge = true;
         }
+    }
+    if (i == g_i_clipbars) {   /* CLIP LEN: wrapper only */
+        w->clip_bars = (int)std::lround(clamp01(n) * (p->nopts - 1));
+        if (!nudge) popup_picked(w->open, w->release, i);
+        return;
     }
     if (i == g_i_cc) {   /* Control Ch: wrapper only, the core doesn't know the key */
         w->cc_ch = (int)std::lround(clamp01(n) * (p->nopts - 1));
@@ -1004,6 +1141,7 @@ static intptr_t dispatcher(AEffect *e, int32_t op, int32_t idx, intptr_t v, void
         const param_t *pp = &PARAMS[idx];
         if (pp->momentary) { copy_str(p, "", 24); return 1; }
         if (idx == g_i_slot) { copy_str(p, slot_title(w->cur), 24); return 1; }
+        if (idx == g_i_clipst) { copy_str(p, w->clip ? w->clip->status() : std::string("-"), 48); return 1; }
         if (pp->nopts) {
             int k = (int)std::lround(get_norm(w, idx) * (pp->nopts - 1));
             copy_str(p, pp->opts[k], 24);
@@ -1104,6 +1242,7 @@ extern "C" __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMa
     w->inst = g_api->create_instance(".", nullptr);
     if (!w->inst) { LOG("[acid_vst] create_instance failed\n"); delete w; return nullptr; }
     alsa_open(w);
+    w->clip.reset(new ClipBridge());
 
     AEffect *e = &w->fx;
     std::memset(e, 0, sizeof *e);
