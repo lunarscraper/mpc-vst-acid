@@ -9,6 +9,8 @@ cd "$(dirname "$0")"
 MPC_VST="$(cd "${MPC_VST:-../../mpc-vst}" && pwd)"
 U="$(id -u):$(id -g)"
 mkdir -p build
+# layout.conf's font_label=fonts/DejaVuSans-Bold.ttf is read relative to this folder: a copy of ../vst/fonts
+rm -rf fonts && cp -r ../vst/fonts fonts
 
 # 1. skin artwork renderer: the browser one, as for ../vst
 # 1.3.0: the browser renderer stays (images/note_strip.png, images/run_*.png need it); force_look.py (vst.json
