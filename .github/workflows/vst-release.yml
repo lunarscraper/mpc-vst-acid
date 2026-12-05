@@ -20,16 +20,16 @@ on:
 
 jobs:
   acid:
-    uses: sd88me/mpc-vst-plugins/.github/workflows/vst-release.yml@7ee6aba241f61061dbc9e3264500f7dc0d56fd13
+    uses: open-mpc/mpc-vst-plugins/.github/workflows/vst-release.yml@1af05b911e8580c8c2e473a1cc10119132e06eca
     permissions:
       contents: write
     with:
       tag: acid-vst-v${{ inputs.version }}
       version: ${{ inputs.version }}
-      tools_ref: 7ee6aba241f61061dbc9e3264500f7dc0d56fd13
+      tools_ref: 1af05b911e8580c8c2e473a1cc10119132e06eca
       vst_dir: vst
-      build: SHADOW_SKIN_MPC_OS=2 bash vst/build.sh
-      host_test: vst/test.sh
+      build: bash vst/build.sh
+      host_test: bash vst/test.sh
       plugin_id: acid
       license: GPL-3.0-only
       about: A TB-303-style acid bassline sequencer (two lines, blendable) that drives a synth track over MIDI.
